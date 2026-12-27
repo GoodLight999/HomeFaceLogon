@@ -22,7 +22,22 @@
 // Pipe workers only post messages. All credential/COM state belongs to LogonUI's thread.
 static constexpr UINT WM_HOST_MESSAGE = WM_APP + 1;
 static constexpr UINT WM_RESUME_SCAN = WM_APP + 2;
+static constexpr UINT WM_DISPLAY_CHANGED = WM_APP + 3;
 static constexpr UINT_PTR RESUME_TIMER = 1;
+// Input normally lights the display at once. If it is still reported off after
+// this long, the report is not trusted enough to withhold face sign-in.
+static constexpr ULONGLONG DISPLAY_OFF_DISTRUST_MS = 2000;
+// A wake with recent input is a person: scan at once. Drivers and power tools
+// also light the display for a moment with nobody there, so let those pass.
+static constexpr DWORD RECENT_INPUT_MS = 5000;
+static constexpr ULONGLONG UNATTENDED_WAKE_MS = 2000;
+// After a timeout on a lit display, input following this much idleness is
+// someone sitting down. The cooldown bounds scans caused by a jittery mouse or
+// an unrecognized user; it applies once such a scan has itself failed.
+static constexpr DWORD RETURN_IDLE_MS = 3000;
+static constexpr ULONGLONG INPUT_SCAN_COOLDOWN_MS = 15000;
+// Input ticks may run slightly ahead of GetTickCount or step back a little.
+static constexpr DWORD INPUT_CLOCK_SKEW_MS = 1000;
 
 // Tracks PIN attempts globally across instances to prevent brute force lock bypass by tile toggling
 static int g_nPinAttempts = 0;
@@ -51,7 +66,17 @@ CSampleCredential::CSampleCredential():
     _resumeTimerId(0),
     _fSelected(false),
     _fResumeScanPending(false),
-    _scanGeneration(0)
+    _scanGeneration(0),
+    _fIgnoreDisplayOff(false),
+    _inputTickAtDisplayOff(0),
+    _inputSinceDisplayOffAt(0),
+    _displayWokeAt(0),
+    _fRescanAfterScan(false),
+    _fInputScan(false),
+    _fWatchInput(false),
+    _fInputReturned(false),
+    _lastInputSeen(0),
+    _inputScanNotBefore(0)
 {
     DllAddRef();
 
@@ -189,10 +214,11 @@ HRESULT CSampleCredential::SetSelected(_Out_ BOOL *pbAutoLogon)
 {
     _fSelected = true;
     _CheckResumeClock();
+    _SyncDisplayState();
     if (_fFaceAuthSuccess && !_HasCurrentFaceProof()) _ResetAuthentication();
     LogInfo(L"Credential SetSelected: face=%d, submitting=%d", _fFaceAuthSuccess, _fSubmitting);
     *pbAutoLogon = _fFaceAuthSuccess ? TRUE : FALSE;
-    if (!_fResumeScanPending && !_fFaceAuthSuccess && !_fSubmitting && !_fScanning) _StartHostProcess();
+    if (!_fResumeScanPending && !_fFaceAuthSuccess && !_fSubmitting && !_fScanning) _StartAutomaticScan();
     return S_OK;
 }
 
@@ -417,7 +443,7 @@ HRESULT CSampleCredential::GetSerialization(_Out_ CREDENTIAL_PROVIDER_GET_SERIAL
                                             _Outptr_result_maybenull_ PWSTR *ppwszOptionalStatusText,
                                             _Out_ CREDENTIAL_PROVIDER_STATUS_ICON *pcpsiOptionalStatusIcon)
 {
-    LogInfo(L"GetSerialization called: _fIsLocalUser=%d, QualifiedUserName='%s'", _fIsLocalUser, _pszQualifiedUserName ? _pszQualifiedUserName : L"NULL");
+    LogInfo(L"GetSerialization called: _fIsLocalUser=%d, QualifiedUserName='%s'", _fIsLocalUser, _pszQualifiedUserName ? MaskQualifiedUserName(_pszQualifiedUserName).c_str() : L"NULL");
     *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
     *ppwszOptionalStatusText = nullptr;
     *pcpsiOptionalStatusIcon = CPSI_NONE;
@@ -725,8 +751,16 @@ HRESULT CSampleCredential::_StartHostProcess()
     LogInfo(L"Starting FaceLogonHost helper process...");
     _llCreationTime = GetTickCount64();
     
-    // Reset status text to clear any stale error from previous run
+    // Reset status text to clear any stale error from previous run. LogonUI may
+    // re-enter and release or restart this tile; then this launch is obsolete.
+    const HWND window = _hMessageWindow;
+    const UINT_PTR generation = _scanGeneration;
     _UpdateStatusText(L"カメラの準備中...");
+    if (_hMessageWindow != window || _scanGeneration != generation)
+    {
+        LogInfo(L"Host launch abandoned: the tile changed while its status was updated.");
+        return S_OK;
+    }
 
     // Stop any existing process first
     _StopHostProcess();
@@ -919,11 +953,18 @@ HRESULT CSampleCredential::_CreateMessageWindow()
     _CheckResumeClock();
     _resumeTimerId = SetTimer(_hMessageWindow, RESUME_TIMER, 500, nullptr);
     if (!_resumeTimerId) LogError(L"Cannot create resume clock timer: %lu", GetLastError());
+    const DWORD displayError = _displayWatch.Start(_hMessageWindow, WM_DISPLAY_CHANGED);
+    if (displayError != ERROR_SUCCESS)
+        LogError(L"Cannot follow display power; face scans will ignore it: %lu", displayError);
     return S_OK;
 }
 
 void CSampleCredential::_DestroyMessageWindow()
 {
+    _displayWatch.Stop();
+    _display = {};
+    _fIgnoreDisplayOff = false;
+    _displayWokeAt = 0;
     if (_hMessageWindow && _resumeTimerId) KillTimer(_hMessageWindow, _resumeTimerId);
     _resumeTimerId = 0;
     if (_hMessageWindow) DestroyWindow(_hMessageWindow);
@@ -946,6 +987,135 @@ bool CSampleCredential::_CheckResumeClock()
     return true;
 }
 
+static DWORD LastInputTick()
+{
+    LASTINPUTINFO input = { sizeof(input) };
+    return GetLastInputInfo(&input) ? input.dwTime : 0;
+}
+
+// Unsigned, so an idle month is not mistaken for a moment ago; only a small
+// backward step counts as no time at all.
+static DWORD ElapsedTicks(DWORD later, DWORD earlier)
+{
+    const DWORD elapsed = later - earlier;
+    return elapsed > MAXDWORD - INPUT_CLOCK_SKEW_MS ? 0 : elapsed;
+}
+
+// Applies display changes on LogonUI's thread. A scan left running in the dark
+// always times out, and nothing else restarts it when the user comes back.
+void CSampleCredential::_SyncDisplayState()
+{
+    using hfl_display::State;
+    const hfl_display::Snapshot latest = _displayWatch.Read();
+    const ULONGLONG now = GetTickCount64();
+    if (!(latest == _display))
+    {
+        LogInfo(L"Display state: %ls", latest.state == State::Off ? L"off" : L"on");
+        const bool woke = latest.wakes != _display.wakes;
+        _display = latest;
+        _fIgnoreDisplayOff = false;
+        _displayWokeAt = 0;
+        if (latest.state == State::Off)
+        {
+            _inputTickAtDisplayOff = LastInputTick();
+            _inputSinceDisplayOffAt = 0;
+            _fWatchInput = false;
+            if (_fScanning) _WaitForDisplay();
+        }
+        else if (woke) _displayWokeAt = now;
+    }
+    else if (_IsDisplayDark())
+    {
+        if (!_inputSinceDisplayOffAt)
+        {
+            if (LastInputTick() != _inputTickAtDisplayOff) _inputSinceDisplayOffAt = now;
+        }
+        else if (now - _inputSinceDisplayOffAt >= DISPLAY_OFF_DISTRUST_MS)
+        {
+            LogInfo(L"Input arrived but the display is still reported off: ignore that report.");
+            _fIgnoreDisplayOff = true;
+            if (_CanStartScan()) _StartAutomaticScan();
+        }
+    }
+
+    if (_displayWokeAt && (ElapsedTicks(GetTickCount(), LastInputTick()) < RECENT_INPUT_MS ||
+        now - _displayWokeAt >= UNATTENDED_WAKE_MS))
+    {
+        _displayWokeAt = 0;
+        if (_fScanning) _fRescanAfterScan = true; // Begun in the dark, it may end before anyone is seen.
+        else if (_CanStartScan())
+        {
+            LogInfo(L"Display woke: start a fresh camera session.");
+            _StartAutomaticScan();
+        }
+    }
+}
+
+bool CSampleCredential::_IsDisplayDark() const
+{
+    return _display.state == hfl_display::State::Off && !_fIgnoreDisplayOff;
+}
+
+// Unattended starts only. The tile must still be the selected one, and a match
+// or submission in progress must never be disturbed.
+bool CSampleCredential::_CanStartScan() const
+{
+    return _fSelected && !_fResumeScanPending && !_fScanning && !_fFaceAuthSuccess &&
+        !_fSubmitting && _pCredProvCredentialEvents;
+}
+
+void CSampleCredential::_StartAutomaticScan()
+{
+    if (!_IsDisplayDark()) _StartHostProcess();
+    // Field updates call into LogonUI, which may dispatch a queued display-off
+    // before the new session is marked as scanning.
+    if (_IsDisplayDark()) _WaitForDisplay();
+}
+
+void CSampleCredential::_WaitForDisplay()
+{
+    LogInfo(L"Display is off: hold the camera until it wakes.");
+    _StopHostProcess();
+    _UpdateStatusText(L"画面が点灯すると顔認証を開始します");
+}
+
+void CSampleCredential::_FinishFailedScan(PCWSTR status, bool watchInput)
+{
+    const bool wokeDuringScan = _fRescanAfterScan;
+    const bool inputScan = _fInputScan;
+    _StopHostProcess();
+    const UINT_PTR generation = _scanGeneration;
+    _UpdateStatusText(status);
+    if (_scanGeneration != generation || !_CanStartScan() || _display.state == hfl_display::State::Off) return;
+    if (wokeDuringScan)
+    {
+        LogInfo(L"Display woke during the failed scan: scan once more.");
+        _StartAutomaticScan();
+    }
+    else if (watchInput)
+    {
+        _fWatchInput = true;
+        _lastInputSeen = LastInputTick();
+        _inputScanNotBefore = GetTickCount64() + (inputScan ? INPUT_SCAN_COOLDOWN_MS : 0);
+    }
+}
+
+// Nobody may be in front of the camera until long after the display woke.
+void CSampleCredential::_CheckReturningUser()
+{
+    if (!_fWatchInput) return;
+    const DWORD input = LastInputTick();
+    if (input && input != _lastInputSeen)
+    {
+        if (ElapsedTicks(input, _lastInputSeen) >= RETURN_IDLE_MS) _fInputReturned = true;
+        _lastInputSeen = input;
+    }
+    if (!_fInputReturned || GetTickCount64() < _inputScanNotBefore || !_CanStartScan()) return;
+    LogInfo(L"Input after an idle, lit lock screen: start a fresh camera session.");
+    _StartAutomaticScan();
+    _fInputScan = true;
+}
+
 LRESULT CALLBACK CSampleCredential::_MessageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     auto credential = reinterpret_cast<CSampleCredential*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -954,33 +1124,38 @@ LRESULT CALLBACK CSampleCredential::_MessageWindowProc(HWND hwnd, UINT message, 
         credential = static_cast<CSampleCredential*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(credential));
     }
-    if (message == WM_HOST_MESSAGE && credential)
+    const bool ownMessage = message == WM_HOST_MESSAGE || message == WM_RESUME_SCAN ||
+        message == WM_DISPLAY_CHANGED || (message == WM_TIMER && wParam == RESUME_TIMER);
+    if (!credential || !ownMessage) return DefWindowProcW(hwnd, message, wParam, lParam);
+    // Calls into LogonUI can re-enter and drop its last reference to this tile.
+    // Never do this for window teardown messages: the destructor sends those.
+    credential->AddRef();
+    credential->_HandleWindowMessage(message, wParam, lParam);
+    credential->Release();
+    return 0;
+}
+
+void CSampleCredential::_HandleWindowMessage(UINT message, WPARAM wParam, LPARAM lParam)
+{
+    // Check before accepting a queued result; WM_TIMER may be delivered later.
+    // A pending resume scan owns the restart, so waking from sleep starts one host.
+    _CheckResumeClock();
+    if (message == WM_HOST_MESSAGE)
     {
-        // Check before accepting a queued result; WM_TIMER may be delivered later.
-        credential->_CheckResumeClock();
         // Queued results from a stopped/replaced camera session must not sign in.
-        if (wParam == credential->_scanGeneration && credential->_fScanning)
-            credential->_HandlePipeMessage(static_cast<uint16_t>(lParam));
-        return 0;
+        if (wParam == _scanGeneration && _fScanning) _HandlePipeMessage(static_cast<uint16_t>(lParam));
     }
-    if (message == WM_TIMER && wParam == RESUME_TIMER && credential)
+    else if (message == WM_RESUME_SCAN)
     {
-        credential->_CheckResumeClock();
-        return 0;
+        if (wParam != _scanGeneration) return;
+        _fResumeScanPending = false;
+        if (_CanStartScan()) _StartHostProcess();
     }
-    if (message == WM_RESUME_SCAN && credential)
+    else
     {
-        credential->_CheckResumeClock();
-        if (wParam == credential->_scanGeneration)
-        {
-            credential->_fResumeScanPending = false;
-            if (credential->_fSelected && !credential->_fScanning &&
-                !credential->_fFaceAuthSuccess && !credential->_fSubmitting && credential->_pCredProvCredentialEvents)
-                credential->_StartHostProcess();
-        }
-        return 0;
+        _SyncDisplayState();
+        if (message == WM_TIMER) _CheckReturningUser();
     }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void CSampleCredential::_ResetAuthentication()
@@ -1015,6 +1190,10 @@ HRESULT CSampleCredential::_ClearPin()
 void CSampleCredential::_StopHostProcess()
 {
     _fResumeScanPending = false;
+    _fRescanAfterScan = false;
+    _fInputScan = false;
+    _fWatchInput = false;
+    _fInputReturned = false;
     _fScanning = false;
     ++_scanGeneration;
     if (_hPipeEvent) SetEvent(_hPipeEvent);
@@ -1165,12 +1344,10 @@ void CSampleCredential::_HandlePipeMessage(uint16_t msgType)
         if (_fFaceAuthSuccess && _pProvider) _pProvider->TriggerAutoLogon();
         break;
     case 5: // MSG_NO_MATCH
-        _StopHostProcess();
-        _UpdateStatusText(L"登録された顔と一致しません");
+        _FinishFailedScan(L"登録された顔と一致しません", true);
         break;
     case 6: // MSG_CAMERA_ERROR
-        _StopHostProcess();
-        _UpdateStatusText(L"カメラを開けませんでした。カメラが他のアプリに使用されていないか確認してください。");
+        _FinishFailedScan(L"カメラを開けませんでした。カメラが他のアプリに使用されていないか確認してください。", false);
         break;
     case 7: // MSG_MODEL_ERROR
         _StopHostProcess();
@@ -1193,8 +1370,12 @@ void CSampleCredential::_UpdateStatusText(PCWSTR pwszStatus)
 
     SHStrDupW(pwszStatus, &_rgFieldStrings[SFI_LOGONSTATUS_TEXT]);
 
-    if (_pCredProvCredentialEvents)
+    // Hold the sink and pass the caller's literal: a re-entrant UnAdvise or
+    // status update releases the members while LogonUI is still using them.
+    if (ICredentialProviderCredentialEvents2* events = _pCredProvCredentialEvents)
     {
-        _pCredProvCredentialEvents->SetFieldString(this, SFI_LOGONSTATUS_TEXT, _rgFieldStrings[SFI_LOGONSTATUS_TEXT]);
+        events->AddRef();
+        events->SetFieldString(this, SFI_LOGONSTATUS_TEXT, pwszStatus);
+        events->Release();
     }
 }

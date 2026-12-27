@@ -4,12 +4,12 @@
 
 [Setup]
 AppName=HomeFaceLogon
-AppVersion=0.3.8
+AppVersion=0.3.9
 AppPublisher=HomeFaceLogon Team
 DefaultDirName={commonpf}\HomeFaceLogon
 DefaultGroupName=HomeFaceLogon
 OutputDir=..\installer_output
-OutputBaseFilename=HomeFaceLogonSetup-v0.3.8-resume-recovery
+OutputBaseFilename=HomeFaceLogonSetup-v0.3.9-display-wake-recovery
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64
@@ -64,6 +64,10 @@ Root: HKLM64; Subkey: "SOFTWARE\Classes\CLSID\{{5fd3d285-0dd9-4362-8855-e0abaacd
 Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{{5fd3d285-0dd9-4362-8855-e0abaacd4af6}"; ValueType: string; ValueName: ""; ValueData: "HomeFaceLogon Credential Provider"; Flags: uninsdeletekey
 
 [Run]
+; Tighten ProgramData ACLs without reducing usability: standard users keep read access to logs/config/models
+; while Users:Modify is removed and credential/template blobs are restricted to SYSTEM and Administrators.
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\HomeFaceLogon"" /inheritance:r /grant:r ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"" ""*S-1-5-32-545:(OI)(CI)RX"""; Flags: runhidden waituntilterminated
+Filename: "{cmd}"; Parameters: "/c if exist ""{commonappdata}\HomeFaceLogon\secret.bin"" icacls ""{commonappdata}\HomeFaceLogon\secret.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"" & if exist ""{commonappdata}\HomeFaceLogon\pin.bin"" icacls ""{commonappdata}\HomeFaceLogon\pin.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"" & if exist ""{commonappdata}\HomeFaceLogon\face.bin"" icacls ""{commonappdata}\HomeFaceLogon\face.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"""; Flags: runhidden waituntilterminated
 ; Load the freshly installed binaries once so antivirus scans the ~64MB OpenCV DLL
 ; here (~3.5 s measured) instead of during the first lock-screen sign-in.
 ; --capabilities only prints a JSON line and touches no data.
