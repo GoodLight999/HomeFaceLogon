@@ -47,6 +47,8 @@ def main():
         root = Path(workspace)
         candidate = root / "candidate"
         candidate.mkdir()
+        subprocess.run(["icacls", str(candidate), "/grant", "*S-1-5-32-545:(OI)(CI)RX"],
+            check=True, capture_output=True)
         password = "Dummy-テスト🔑-пароль-é!"
         result = subprocess.run([str(exe), "--data-dir", str(candidate), "--sid", "S-1-5-21-123-456-789-1001"],
             input=(password + "\n1234\n").encode("utf-8"), capture_output=True, timeout=30)
@@ -55,6 +57,9 @@ def main():
         config = json.loads((candidate / "config.json").read_text(encoding="utf-8"))
         assert config["targetSid"] == "S-1-5-21-123-456-789-1001"
         assert (candidate / "pin.bin").stat().st_size == 60
+        for name, readable in [("secret.bin", False), ("pin.bin", False), ("config.json", True)]:
+            acl = subprocess.run(["icacls", str(candidate / name)], check=True, capture_output=True).stdout
+            assert (b"\\Users:" in acl) == readable, name + " has the wrong access for standard users"
         print("PASS setup helper preserves Japanese, emoji and other UTF-8 password characters")
 
         snapshot = {name: (candidate / name).read_bytes() for name in ["secret.bin", "pin.bin", "config.json"]}

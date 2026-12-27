@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
@@ -18,12 +19,47 @@ extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16, revision: u32, descriptor: *mut *mut c_void, size: *mut u32) -> i32;
+    fn SetFileSecurityW(path: *const u16, information: u32, descriptor: *mut c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+// secret.bin and face.bin use machine-scope DPAPI: any local reader can decrypt them.
+// SYSTEM, Administrators and the owner keep access; Users inherit nothing.
+fn restrict_to_administrators(path: &Path) -> Result<(), String> {
+    let flags = if path.is_dir() { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;OW)")
+        .encode_utf16().chain(Some(0)).collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let result = if SetFileSecurityW(wide.as_ptr(), 4 /* DACL */, descriptor) == 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else { Ok(()) };
+        LocalFree(descriptor);
+        result
+    }
+}
+
 pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     let temp = path.with_file_name(format!(".{}-{}.tmp",
         path.file_name().ok_or("Missing file name")?.to_string_lossy(), suffix()));
     let result = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)
             .map_err(|e| e.to_string())?;
+        // Replacing a file drops its old ACL, so protect the new one before it has contents.
+        if path.extension().is_some_and(|e| e == "bin") { restrict_to_administrators(&temp)?; }
         file.write_all(contents).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
         drop(file);
         let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -84,7 +120,9 @@ pub fn transactional_setup(
     let workspace = dir.join(format!(".setup-{}", suffix()));
     let candidate = workspace.join("candidate");
     let backup = workspace.join("backup");
-    fs::create_dir_all(&candidate).map_err(|e| e.to_string())?;
+    fs::create_dir(&workspace).map_err(|e| e.to_string())?;
+    restrict_to_administrators(&workspace)?;
+    fs::create_dir(&candidate).map_err(|e| e.to_string())?;
     fs::create_dir(&backup).map_err(|e| e.to_string())?;
     for item in &snapshot {
         if let Some(contents) = &item.contents {
@@ -169,6 +207,32 @@ mod tests {
             if initial_setup { expect(&dir.0, b"old"); }
             else { for name in SETUP_FILES { assert!(!dir.0.join(name).exists()); } }
         }
+    }
+    fn acl(path: &Path) -> String {
+        let output = std::process::Command::new("icacls").arg(path).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+    #[test]
+    fn re_enrollment_keeps_secrets_unreadable_by_standard_users() {
+        let dir = Scratch::new();
+        assert!(std::process::Command::new("icacls").arg(&dir.0)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX", "/q"]).status().unwrap().success());
+        fill(&dir.0, b"old");
+        assert!(acl(&dir.0.join("secret.bin")).contains("Users:"));
+        transactional_setup(&dir.0, true, |_| Ok(()), |candidate| {
+            fill(candidate, b"new");
+            for name in SETUP_FILES {
+                assert!(!acl(&candidate.join(name)).contains("Users:"));
+                assert!(!acl(&candidate.with_file_name("backup").join(name)).contains("Users:"));
+            }
+            Ok("ok".into())
+        }).unwrap();
+        for name in ["secret.bin", "pin.bin", "face.bin"] {
+            assert!(!acl(&dir.0.join(name)).contains("Users:"), "{name}");
+        }
+        // The manager's settings stay readable without elevation.
+        assert!(acl(&dir.0.join("config.json")).contains("Users:"));
     }
     #[test]
     fn incomplete_success_cannot_be_committed() {
