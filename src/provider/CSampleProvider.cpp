@@ -357,7 +357,7 @@ HRESULT CSampleProvider::_EnumerateCredentials()
                 LogInfo(L"User[%d]: DisplayName='%ls', UserName='%ls', QualifiedName='%ls', SID='%ls', ProviderID='%ls'",
                         i,
                         wsDisplayName.c_str(),
-                        wsUserName.c_str(),
+                        MaskQualifiedUserName(wsUserName).c_str(),
                         MaskQualifiedUserName(wsQualifiedName).c_str(),
                         MaskSid(wsSid).c_str(),
                         _GuidToString(providerId).c_str());

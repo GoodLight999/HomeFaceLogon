@@ -23,10 +23,12 @@
 #include "../common/camera_capture.h"
 
 #include <bcrypt.h>
+#include <sddl.h>
 
 #pragma comment(lib, "Crypt32.lib")
 #pragma comment(lib, "Shlwapi.lib")
 #pragma comment(lib, "Bcrypt.lib")
+#pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Strmiids.lib")
 #pragma comment(lib, "Ole32.lib")
 #pragma comment(lib, "OleAut32.lib")
@@ -299,6 +301,19 @@ std::wstring GetModelPath(const std::wstring& filename) {
     return filename;
 }
 
+// secret.bin and face.bin use machine-scope DPAPI: any local reader can decrypt them.
+// Replacing a file drops its old ACL; protect each new file before it has contents.
+static bool RestrictToAdministrators(const std::wstring& path)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+        return false;
+    const BOOL ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+    LocalFree(descriptor);
+    return ok != FALSE;
+}
+
 template <typename Writer>
 static bool WriteFileAtomically(const std::wstring& finalPath, Writer writer)
 {
@@ -306,6 +321,12 @@ static bool WriteFileAtomically(const std::wstring& finalPath, Writer writer)
     {
         std::ofstream file(tempPath, std::ios::out | std::ios::binary | std::ios::trunc);
         if (!file.is_open()) return false;
+        if (fs::path(finalPath).extension() == L".bin" && !RestrictToAdministrators(tempPath))
+        {
+            file.close();
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
         writer(file);
         file.flush();
         if (!file.good())

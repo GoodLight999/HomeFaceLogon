@@ -67,6 +67,10 @@ Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\
 ; Tighten ProgramData ACLs without reducing usability: standard users keep read access to logs/config/models
 ; while Users:Modify is removed and credential/template blobs are restricted to SYSTEM and Administrators.
 Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\HomeFaceLogon"" /inheritance:r /grant:r ""*S-1-5-18:(OI)(CI)F"" ""*S-1-5-32-544:(OI)(CI)F"" ""*S-1-5-32-545:(OI)(CI)RX"""; Flags: runhidden waituntilterminated
+; [Dirs] only adds entries, so a broader grant already on these folders (Users:Modify was found
+; on a development PC) survives an upgrade. Drop it and inherit the read-only access set above.
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\HomeFaceLogon\models"" /reset"; Flags: runhidden waituntilterminated
+Filename: "{sys}\icacls.exe"; Parameters: """{commonappdata}\HomeFaceLogon\logs"" /reset"; Flags: runhidden waituntilterminated
 Filename: "{cmd}"; Parameters: "/c if exist ""{commonappdata}\HomeFaceLogon\secret.bin"" icacls ""{commonappdata}\HomeFaceLogon\secret.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"" & if exist ""{commonappdata}\HomeFaceLogon\pin.bin"" icacls ""{commonappdata}\HomeFaceLogon\pin.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"" & if exist ""{commonappdata}\HomeFaceLogon\face.bin"" icacls ""{commonappdata}\HomeFaceLogon\face.bin"" /inheritance:r /grant:r ""*S-1-5-18:F"" ""*S-1-5-32-544:F"""; Flags: runhidden waituntilterminated
 ; Load the freshly installed binaries once so antivirus scans the ~64MB OpenCV DLL
 ; here (~3.5 s measured) instead of during the first lock-screen sign-in.
