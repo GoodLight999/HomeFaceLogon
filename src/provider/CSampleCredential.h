@@ -146,6 +146,15 @@ public:
     ULONGLONG                               _inputSinceDisplayOffAt;                        // First input after display-off (GetTickCount64), or 0.
     ULONGLONG                               _displayWokeAt;                                 // Wake whose scan has not started yet (GetTickCount64), or 0.
 
+    // Follow-ups to a failed scan. _StopHostProcess clears them, so none can
+    // outlive its session, tile selection or event subscription.
+    bool                                    _fRescanAfterScan;                              // The display woke while this scan was running.
+    bool                                    _fInputScan;                                    // A returning user started this scan.
+    bool                                    _fWatchInput;                                   // Timed out on a lit display: wait for someone to return.
+    bool                                    _fInputReturned;                                // Someone did; the scan starts after any cooldown.
+    DWORD                                   _lastInputSeen;
+    ULONGLONG                               _inputScanNotBefore;
+
     HRESULT _CreateMessageWindow();
     void _DestroyMessageWindow();
     bool _CheckResumeClock();
@@ -154,7 +163,10 @@ public:
     bool _CanStartScan() const;
     void _StartAutomaticScan();
     void _WaitForDisplay();
+    void _FinishFailedScan(PCWSTR status, bool watchInput);
+    void _CheckReturningUser();
     static LRESULT CALLBACK _MessageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void _HandleWindowMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void _ResetAuthentication();
     bool _HasCurrentFaceProof() const;
     HRESULT _ClearPin();

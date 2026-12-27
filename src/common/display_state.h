@@ -13,7 +13,15 @@ enum class State { Unknown, Off, On };
 struct Snapshot
 {
     State state = State::Unknown;
-    ULONG wakes = 0; // Off -> On edges, so a wake survives message coalescing.
+    // Edge counts, so a change survives message coalescing. A repeated "off"
+    // also counts: it means the "on" in between was lost.
+    ULONG wakes = 0;
+    ULONG offs = 0;
+
+    bool operator==(const Snapshot& other) const
+    {
+        return state == other.state && wakes == other.wakes && offs == other.offs;
+    }
 };
 
 // Follows this session's display power with a powrprof callback, the mechanism
@@ -102,12 +110,12 @@ private:
         for (DisplayWatch* watch = Head(); watch; watch = watch->_next)
         {
             if (watch->_id != reinterpret_cast<ULONG_PTR>(context)) continue;
-            if (watch->_snapshot.state != state)
-            {
-                if (watch->_snapshot.state == State::Off) ++watch->_snapshot.wakes;
-                watch->_snapshot.state = state;
-                PostMessageW(watch->_window, watch->_message, 0, 0);
-            }
+            Snapshot& snapshot = watch->_snapshot;
+            if (state == State::On && snapshot.state == State::On) break; // Still lit, e.g. dimmed.
+            if (state == State::Off) ++snapshot.offs;
+            else if (snapshot.state == State::Off) ++snapshot.wakes;
+            snapshot.state = state;
+            PostMessageW(watch->_window, watch->_message, 0, 0);
             break;
         }
         ReleaseSRWLockExclusive(&Lock());

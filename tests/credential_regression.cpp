@@ -6,6 +6,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <functional>
 #include "../src/provider/config.h"
 #include "../src/setup/credential_input.h"
 #include "../src/common/camera_preference.h"
@@ -81,8 +82,9 @@ static HRESULT TestRetrieveNegotiateAuthPackage(ULONG* package);
 #undef RetrieveNegotiateAuthPackage
 
 HINSTANCE g_hinst = GetModuleHandleW(nullptr);
-void DllAddRef() {}
-void DllRelease() {}
+static int liveObjects = 0; // Every COM object holds one DLL reference until its destructor.
+void DllAddRef() { ++liveObjects; }
+void DllRelease() { --liveObjects; }
 void LogInit() {}
 void LogShutdown() {}
 void LogInfo(const wchar_t*, ...) {}
@@ -122,6 +124,12 @@ public:
         launches = hostLaunches;
         c->_fScanning = true;
         return once;
+    }
+    static void ageCooldown(CSampleCredential* c) { c->_inputScanNotBefore -= INPUT_SCAN_COOLDOWN_MS; }
+    static void finishCameraError(CSampleCredential* c) { c->_HandlePipeMessage(6); }
+    static bool hasWindow(CSampleCredential* c) { return c->_hMessageWindow != nullptr; }
+    static void queueNoMatch(CSampleCredential* c) {
+        PostMessageW(c->_hMessageWindow, WM_HOST_MESSAGE, c->_scanGeneration, 5);
     }
     static PCWSTR pin(CSampleCredential* c) { return c->_rgFieldStrings[SFI_PASSWORD]; }
     static void tick(CSampleCredential* c) { SendMessageW(c->_hMessageWindow, WM_TIMER, RESUME_TIMER, 0); pump(c); }
@@ -276,7 +284,11 @@ public:
     IFACEMETHODIMP_(ULONG) Release() override { return 1; }
     IFACEMETHODIMP SetFieldState(ICredentialProviderCredential*, DWORD, CREDENTIAL_PROVIDER_FIELD_STATE) override { return S_OK; }
     IFACEMETHODIMP SetFieldInteractiveState(ICredentialProviderCredential*, DWORD, CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE) override { return S_OK; }
-    IFACEMETHODIMP SetFieldString(ICredentialProviderCredential*, DWORD, LPCWSTR) override { return S_OK; }
+    IFACEMETHODIMP SetFieldString(ICredentialProviderCredential*, DWORD, LPCWSTR text) override {
+        if (auto hook = std::move(onFieldString)) { onFieldString = nullptr; hook(text); }
+        return S_OK;
+    }
+    std::function<void(LPCWSTR)> onFieldString; // Runs once, as re-entrant LogonUI code would.
     IFACEMETHODIMP SetFieldCheckbox(ICredentialProviderCredential*, DWORD, BOOL, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP SetFieldBitmap(ICredentialProviderCredential*, DWORD, HBITMAP) override { return S_OK; }
     IFACEMETHODIMP SetFieldComboBoxSelectedItem(ICredentialProviderCredential*, DWORD, DWORD) override { return S_OK; }
@@ -289,19 +301,221 @@ public:
     IFACEMETHODIMP SetFieldOptions(ICredentialProviderCredential*, DWORD, CREDENTIAL_PROVIDER_CREDENTIAL_FIELD_OPTIONS) override { return S_OK; }
 };
 
+// Shared by the display and follow-up tests: a tile advised on a display state,
+// with the last input a minute old.
+static CSampleCredential* beginTile(TestEvents& events, DWORD initial) {
+    displayInitial = initial;
+    testInputTick = GetTickCount() - 60000;
+    auto c = CredentialTestAccess::create();
+    check(SUCCEEDED(c->Advise(&events)), "display test advise failed");
+    return c;
+}
+static void endTile(CSampleCredential* c) { c->UnAdvise(); c->Release(); }
+
+static void testScanFollowUps() {
+    using T = CredentialTestAccess;
+    TestEvents events;
+    BOOL autoLogon = FALSE;
+    int launches;
+
+    // The display woke, the scan timed out, and only later does someone sit down.
+    auto c = beginTile(events, 1);
+    launches = hostLaunches;
+    c->SetSelected(&autoLogon);
+    check(T::scanStarted(c, launches), "first scan did not start");
+    testInputTick += 10000;
+    T::tick(c);
+    check(hostLaunches == launches, "input restarted a running scan");
+    T::finishNoMatch(c);
+    T::tick(c);
+    check(hostLaunches == launches, "input from before the timeout restarted the scan");
+    for (int i = 0; i < 8; ++i) { testInputTick += 500; T::tick(c); }
+    check(hostLaunches == launches, "continuous input counted as someone returning");
+    testInputTick -= 200; // Windows does not guarantee that this tick only increases.
+    T::tick(c);
+    check(hostLaunches == launches, "input tick stepping back counted as someone returning");
+    testInputTick += 30000;
+    T::tick(c);
+    check(T::scanStarted(c, launches), "returning user on a lit lock screen was not scanned");
+    T::finishNoMatch(c);
+    testInputTick += 4000;
+    T::tick(c); T::tick(c);
+    check(hostLaunches == launches, "input scans ignored their cooldown");
+    T::ageCooldown(c);
+    T::tick(c);
+    check(T::scanStarted(c, launches), "return during the cooldown was forgotten");
+    T::finishNoMatch(c);
+    T::ageCooldown(c);
+    T::tick(c);
+    check(hostLaunches == launches, "one return kept restarting scans");
+    T::display(c, 0);
+    testInputTick += 30000;
+    T::tick(c);
+    check(hostLaunches == launches, "return watch survived display-off");
+    T::display(c, 1); T::ageWake(c); T::tick(c);
+    check(T::scanStarted(c, launches), "wake after a return watch did not scan");
+    T::finishNoMatch(c);
+    c->SetDeselected();
+    testInputTick += 30000;
+    T::tick(c);
+    check(hostLaunches == launches, "return watch survived deselection");
+    c->SetSelected(&autoLogon);
+    check(T::scanStarted(c, launches), "reselection did not scan");
+    T::finishNoMatch(c);
+    c->UnAdvise();
+    check(SUCCEEDED(c->Advise(&events)), "re-advise failed");
+    testInputTick += 30000;
+    T::tick(c);
+    check(hostLaunches == launches, "return watch survived UnAdvise");
+    c->SetSelected(&autoLogon);
+    check(T::scanStarted(c, launches), "scan after re-advise did not start");
+    T::finishNoMatch(c);
+    T::match(c);
+    testInputTick += 30000;
+    T::tick(c);
+    check(hostLaunches == launches && T::pending(c), "returning input disturbed a face match");
+    endTile(c);
+    std::cout << "PASS someone returning to a lit, timed-out lock screen is scanned, with a cooldown\n";
+
+    // The display wakes while a scan begun in the dark is still running.
+    for (bool cameraError : {false, true}) {
+        c = beginTile(events, 0);
+        T::enableRetry(c);
+        launches = hostLaunches;
+        c->SetSelected(&autoLogon);
+        c->CommandLinkClicked(SFI_LAUNCHWINDOW_LINK);
+        check(T::scanStarted(c, launches), "manual scan in the dark did not start");
+        testInputTick = GetTickCount();
+        T::display(c, 1);
+        check(hostLaunches == launches && T::scanning(c), "display wake interrupted a running scan");
+        if (cameraError) T::finishCameraError(c); else T::finishNoMatch(c);
+        check(T::scanStarted(c, launches), "display wake during a scan was dropped");
+        if (cameraError) T::finishCameraError(c); else T::finishNoMatch(c);
+        T::tick(c);
+        check(hostLaunches == launches, "display wake during a scan repeated more than once");
+        endTile(c);
+    }
+    c = beginTile(events, 0);
+    T::enableRetry(c);
+    launches = hostLaunches;
+    c->SetSelected(&autoLogon);
+    c->CommandLinkClicked(SFI_LAUNCHWINDOW_LINK);
+    check(T::scanStarted(c, launches), "second manual scan did not start");
+    testInputTick = GetTickCount();
+    T::display(c, 1);
+    T::display(c, 0);
+    check(!T::scanning(c), "display-off left the follow-up scan running");
+    T::tick(c);
+    check(hostLaunches == launches, "follow-up scan survived display-off");
+    endTile(c);
+    std::cout << "PASS display wake during a running scan is kept for exactly one follow-up\n";
+
+    // Windows reports "off" twice: the wake in between was lost.
+    c = beginTile(events, 0);
+    launches = hostLaunches;
+    c->SetSelected(&autoLogon);
+    testInputTick = GetTickCount();
+    T::tick(c); // Input noticed; the distrust period is running.
+    T::display(c, 0);
+    T::ageInput(c);
+    T::tick(c); T::ageInput(c); T::tick(c);
+    check(hostLaunches == launches, "input older than the latest display-off caused a dark scan");
+    testInputTick += 100;
+    T::tick(c); T::ageInput(c); T::tick(c);
+    check(T::scanStarted(c, launches), "repeated display-off disabled the stale-report escape");
+    endTile(c);
+    std::cout << "PASS repeated display-off restarts the input baseline\n";
+
+    // Tick arithmetic across the DWORD sign bit and small clock skew.
+    for (DWORD days : {1, 25, 30, 49}) {
+        c = beginTile(events, 0);
+        launches = hostLaunches;
+        c->SetSelected(&autoLogon);
+        testInputTick = GetTickCount() - days * 24 * 3600 * 1000;
+        T::display(c, 1);
+        check(hostLaunches == launches, "weeks without input looked like recent input");
+        testInputTick = GetTickCount() + 300;
+        T::tick(c);
+        check(T::scanStarted(c, launches), "input slightly ahead of the clock was not recent");
+        T::finishNoMatch(c);
+        testInputTick += days * 24 * 3600 * 1000;
+        T::tick(c);
+        check(T::scanStarted(c, launches), "return after weeks of idleness was not recognized");
+        endTile(c);
+    }
+    std::cout << "PASS idle times from one day to 49 days are measured correctly\n";
+}
+
+static void testReentrantTeardown() {
+    using T = CredentialTestAccess;
+    TestEvents events;
+    BOOL autoLogon = FALSE;
+    const int liveBefore = liveObjects;
+
+    // LogonUI releases the tile while the scan is being started from the timer.
+    auto c = beginTile(events, 0);
+    c->SetSelected(&autoLogon);
+    int launches = hostLaunches;
+    bool aliveInCallback = false;
+    const HWND window = T::powerWindow(c);
+    std::thread(sendDisplay, displayCallback, 1).join();
+    testInputTick = GetTickCount();
+    events.onFieldString = [&](LPCWSTR text) {
+        c->UnAdvise();
+        c->Release(); // LogonUI's last reference
+        aliveInCallback = liveObjects == liveBefore + 1 && wcslen(text) > 0;
+    };
+    SendMessageW(window, WM_TIMER, RESUME_TIMER, 0);
+    check(aliveInCallback, "tile was destroyed while its own window procedure was running");
+    check(liveObjects == liveBefore, "tile leaked or was destroyed twice after re-entrant release");
+    check(hostLaunches == launches && !IsWindow(window), "camera host was launched for a released tile");
+    check(displayRegistrations == 0, "re-entrant release leaked the display subscription");
+
+    // The same while a finished scan reports its result, with a follow-up due.
+    c = beginTile(events, 0);
+    T::enableRetry(c);
+    c->SetSelected(&autoLogon);
+    launches = hostLaunches;
+    c->CommandLinkClicked(SFI_LAUNCHWINDOW_LINK);
+    check(T::scanStarted(c, launches), "scan before re-entrant release did not start");
+    testInputTick = GetTickCount();
+    T::display(c, 1);
+    T::queueNoMatch(c);
+    events.onFieldString = [&](LPCWSTR) { c->UnAdvise(); };
+    T::pump(c);
+    check(hostLaunches == launches && !T::hasWindow(c), "follow-up scan ran after re-entrant UnAdvise");
+    c->Release();
+
+    // Re-entrant replacement: the nested launch wins and only one host starts.
+    c = beginTile(events, 0);
+    c->SetSelected(&autoLogon);
+    launches = hostLaunches;
+    std::thread(sendDisplay, displayCallback, 1).join();
+    testInputTick = GetTickCount();
+    displayInitial = 1;
+    events.onFieldString = [&](LPCWSTR) {
+        c->UnAdvise();
+        c->Advise(&events);
+        c->SetSelected(&autoLogon);
+    };
+    T::tick(c);
+    check(hostLaunches == launches + 1, "obsolete launch continued after the tile was re-advised");
+    endTile(c);
+
+    // Ordinary final release: window teardown must not resurrect the object.
+    c = beginTile(events, 1);
+    c->Release();
+    check(liveObjects == liveBefore && displayRegistrations == 0, "final release without UnAdvise was unbalanced");
+    std::cout << "PASS LogonUI may release or replace a tile from inside its own callbacks\n";
+}
+
 static void testDisplayPower() {
     using T = CredentialTestAccess;
     TestEvents events;
     BOOL autoLogon = FALSE;
-    auto begin = [&](DWORD initial) {
-        displayInitial = initial;
-        testInputTick = GetTickCount() - 60000;
-        auto c = T::create();
-        check(SUCCEEDED(c->Advise(&events)), "display test advise failed");
-        return c;
-    };
+    auto begin = [&](DWORD initial) { return beginTile(events, initial); };
     auto touch = [] { testInputTick = GetTickCount(); };
-    auto end = [](CSampleCredential* c) { c->UnAdvise(); c->Release(); };
+    auto end = endTile;
     int launches;
 
     // A (and D): lit lock screen scans at once, times out, then hours of darkness.
@@ -469,6 +683,9 @@ static void testDisplayPower() {
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     check(hostLaunches == launches, "queued wake ran after teardown");
     std::cout << "PASS display changes never touch deselected, matched, submitting or released tiles\n";
+
+    testScanFollowUps();
+    testReentrantTeardown();
 
     // Callbacks racing with teardown, then the real Windows API.
     std::atomic<bool> stop{false};
