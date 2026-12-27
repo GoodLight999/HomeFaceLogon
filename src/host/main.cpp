@@ -90,6 +90,20 @@ void HostLog(const char* level, const char* format, ...)
     }
 }
 
+// Every display wake can start a session, so bound this log like the
+// provider's: keep one previous file once it passes 2 MB.
+static void RotateHostLog()
+{
+    wchar_t path[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, path))) return;
+    PathAppendW(path, L"HomeFaceLogon\\logs\\FaceLogonHost.log");
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) return;
+    if (info.nFileSizeHigh == 0 && info.nFileSizeLow <= 2 * 1024 * 1024) return;
+    const std::wstring previous = std::wstring(path) + L".1";
+    MoveFileExW(path, previous.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 bool SendPipeMessage(MessageType type)
 {
     if (g_hPipe == INVALID_HANDLE_VALUE) return false;
@@ -543,6 +557,7 @@ static long long GetMsSinceProcessCreation()
 
 int main(int argc, char* argv[])
 {
+    RotateHostLog();
     HostLog("INFO", "FaceLogonHost helper process starting (process start -> main: %lld ms)...",
             GetMsSinceProcessCreation());
     hfl_camera::ConfigureOpenCvCameraEnvironment();

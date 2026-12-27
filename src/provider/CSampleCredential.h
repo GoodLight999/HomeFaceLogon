@@ -25,6 +25,7 @@
 #include "dll.h"
 #include "resource.h"
 #include "../common/scan_timeout.h"
+#include "../common/display_state.h"
 
 class CSampleCredential : public ICredentialProviderCredential2, ICredentialProviderCredentialWithFieldOptions
 {
@@ -138,10 +139,21 @@ public:
     bool                                    _fSelected;
     bool                                    _fResumeScanPending;
     std::atomic<UINT_PTR>                   _scanGeneration;
+    hfl_display::DisplayWatch                _displayWatch;
+    hfl_display::Snapshot                    _display;                                       // Display state already acted on by the UI thread.
+    bool                                    _fIgnoreDisplayOff;                             // The reported "off" was contradicted by user input.
+    DWORD                                   _inputTickAtDisplayOff;
+    ULONGLONG                               _inputSinceDisplayOffAt;                        // First input after display-off (GetTickCount64), or 0.
+    ULONGLONG                               _displayWokeAt;                                 // Wake whose scan has not started yet (GetTickCount64), or 0.
 
     HRESULT _CreateMessageWindow();
     void _DestroyMessageWindow();
     bool _CheckResumeClock();
+    void _SyncDisplayState();
+    bool _IsDisplayDark() const;
+    bool _CanStartScan() const;
+    void _StartAutomaticScan();
+    void _WaitForDisplay();
     static LRESULT CALLBACK _MessageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void _ResetAuthentication();
     bool _HasCurrentFaceProof() const;

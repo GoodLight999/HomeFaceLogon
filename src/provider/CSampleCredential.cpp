@@ -22,7 +22,15 @@
 // Pipe workers only post messages. All credential/COM state belongs to LogonUI's thread.
 static constexpr UINT WM_HOST_MESSAGE = WM_APP + 1;
 static constexpr UINT WM_RESUME_SCAN = WM_APP + 2;
+static constexpr UINT WM_DISPLAY_CHANGED = WM_APP + 3;
 static constexpr UINT_PTR RESUME_TIMER = 1;
+// Input normally lights the display at once. If it is still reported off after
+// this long, the report is not trusted enough to withhold face sign-in.
+static constexpr ULONGLONG DISPLAY_OFF_DISTRUST_MS = 2000;
+// A wake with recent input is a person: scan at once. Drivers and power tools
+// also light the display for a moment with nobody there, so let those pass.
+static constexpr LONG RECENT_INPUT_MS = 5000;
+static constexpr ULONGLONG UNATTENDED_WAKE_MS = 2000;
 
 // Tracks PIN attempts globally across instances to prevent brute force lock bypass by tile toggling
 static int g_nPinAttempts = 0;
@@ -51,7 +59,11 @@ CSampleCredential::CSampleCredential():
     _resumeTimerId(0),
     _fSelected(false),
     _fResumeScanPending(false),
-    _scanGeneration(0)
+    _scanGeneration(0),
+    _fIgnoreDisplayOff(false),
+    _inputTickAtDisplayOff(0),
+    _inputSinceDisplayOffAt(0),
+    _displayWokeAt(0)
 {
     DllAddRef();
 
@@ -189,10 +201,11 @@ HRESULT CSampleCredential::SetSelected(_Out_ BOOL *pbAutoLogon)
 {
     _fSelected = true;
     _CheckResumeClock();
+    _SyncDisplayState();
     if (_fFaceAuthSuccess && !_HasCurrentFaceProof()) _ResetAuthentication();
     LogInfo(L"Credential SetSelected: face=%d, submitting=%d", _fFaceAuthSuccess, _fSubmitting);
     *pbAutoLogon = _fFaceAuthSuccess ? TRUE : FALSE;
-    if (!_fResumeScanPending && !_fFaceAuthSuccess && !_fSubmitting && !_fScanning) _StartHostProcess();
+    if (!_fResumeScanPending && !_fFaceAuthSuccess && !_fSubmitting && !_fScanning) _StartAutomaticScan();
     return S_OK;
 }
 
@@ -919,11 +932,18 @@ HRESULT CSampleCredential::_CreateMessageWindow()
     _CheckResumeClock();
     _resumeTimerId = SetTimer(_hMessageWindow, RESUME_TIMER, 500, nullptr);
     if (!_resumeTimerId) LogError(L"Cannot create resume clock timer: %lu", GetLastError());
+    const DWORD displayError = _displayWatch.Start(_hMessageWindow, WM_DISPLAY_CHANGED);
+    if (displayError != ERROR_SUCCESS)
+        LogError(L"Cannot follow display power; face scans will ignore it: %lu", displayError);
     return S_OK;
 }
 
 void CSampleCredential::_DestroyMessageWindow()
 {
+    _displayWatch.Stop();
+    _display = {};
+    _fIgnoreDisplayOff = false;
+    _displayWokeAt = 0;
     if (_hMessageWindow && _resumeTimerId) KillTimer(_hMessageWindow, _resumeTimerId);
     _resumeTimerId = 0;
     if (_hMessageWindow) DestroyWindow(_hMessageWindow);
@@ -946,6 +966,88 @@ bool CSampleCredential::_CheckResumeClock()
     return true;
 }
 
+static DWORD LastInputTick()
+{
+    LASTINPUTINFO input = { sizeof(input) };
+    return GetLastInputInfo(&input) ? input.dwTime : 0;
+}
+
+// Applies display changes on LogonUI's thread. A scan left running in the dark
+// always times out, and nothing else restarts it when the user comes back.
+void CSampleCredential::_SyncDisplayState()
+{
+    using hfl_display::State;
+    const hfl_display::Snapshot latest = _displayWatch.Read();
+    const ULONGLONG now = GetTickCount64();
+    if (latest.state != _display.state || latest.wakes != _display.wakes)
+    {
+        LogInfo(L"Display state: %ls", latest.state == State::Off ? L"off" : L"on");
+        const bool woke = latest.wakes != _display.wakes;
+        _display = latest;
+        _fIgnoreDisplayOff = false;
+        _displayWokeAt = 0;
+        if (latest.state == State::Off)
+        {
+            _inputTickAtDisplayOff = LastInputTick();
+            _inputSinceDisplayOffAt = 0;
+            if (_fScanning) _WaitForDisplay();
+        }
+        else if (woke) _displayWokeAt = now;
+    }
+    else if (_IsDisplayDark())
+    {
+        if (!_inputSinceDisplayOffAt)
+        {
+            if (LastInputTick() != _inputTickAtDisplayOff) _inputSinceDisplayOffAt = now;
+        }
+        else if (now - _inputSinceDisplayOffAt >= DISPLAY_OFF_DISTRUST_MS)
+        {
+            LogInfo(L"Input arrived but the display is still reported off: ignore that report.");
+            _fIgnoreDisplayOff = true;
+            if (_CanStartScan()) _StartAutomaticScan();
+        }
+    }
+
+    if (_displayWokeAt && (static_cast<LONG>(GetTickCount() - LastInputTick()) < RECENT_INPUT_MS ||
+        now - _displayWokeAt >= UNATTENDED_WAKE_MS))
+    {
+        _displayWokeAt = 0;
+        if (_CanStartScan())
+        {
+            LogInfo(L"Display woke: start a fresh camera session.");
+            _StartAutomaticScan();
+        }
+    }
+}
+
+bool CSampleCredential::_IsDisplayDark() const
+{
+    return _display.state == hfl_display::State::Off && !_fIgnoreDisplayOff;
+}
+
+// Unattended starts only. The tile must still be the selected one, and a match
+// or submission in progress must never be disturbed.
+bool CSampleCredential::_CanStartScan() const
+{
+    return _fSelected && !_fResumeScanPending && !_fScanning && !_fFaceAuthSuccess &&
+        !_fSubmitting && _pCredProvCredentialEvents;
+}
+
+void CSampleCredential::_StartAutomaticScan()
+{
+    if (!_IsDisplayDark()) _StartHostProcess();
+    // Field updates call into LogonUI, which may dispatch a queued display-off
+    // before the new session is marked as scanning.
+    if (_IsDisplayDark()) _WaitForDisplay();
+}
+
+void CSampleCredential::_WaitForDisplay()
+{
+    LogInfo(L"Display is off: hold the camera until it wakes.");
+    _StopHostProcess();
+    _UpdateStatusText(L"画面が点灯すると顔認証を開始します");
+}
+
 LRESULT CALLBACK CSampleCredential::_MessageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     auto credential = reinterpret_cast<CSampleCredential*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -966,6 +1068,14 @@ LRESULT CALLBACK CSampleCredential::_MessageWindowProc(HWND hwnd, UINT message, 
     if (message == WM_TIMER && wParam == RESUME_TIMER && credential)
     {
         credential->_CheckResumeClock();
+        credential->_SyncDisplayState();
+        return 0;
+    }
+    if (message == WM_DISPLAY_CHANGED && credential)
+    {
+        // A pending resume scan owns the restart, so waking from sleep starts one host.
+        credential->_CheckResumeClock();
+        credential->_SyncDisplayState();
         return 0;
     }
     if (message == WM_RESUME_SCAN && credential)
@@ -974,9 +1084,7 @@ LRESULT CALLBACK CSampleCredential::_MessageWindowProc(HWND hwnd, UINT message, 
         if (wParam == credential->_scanGeneration)
         {
             credential->_fResumeScanPending = false;
-            if (credential->_fSelected && !credential->_fScanning &&
-                !credential->_fFaceAuthSuccess && !credential->_fSubmitting && credential->_pCredProvCredentialEvents)
-                credential->_StartHostProcess();
+            if (credential->_CanStartScan()) credential->_StartHostProcess();
         }
         return 0;
     }
